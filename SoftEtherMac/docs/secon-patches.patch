@@ -1,0 +1,1016 @@
+diff --git a/internal/api/server.go b/internal/api/server.go
+index 9526e94..4350b0d 100644
+--- a/internal/api/server.go
++++ b/internal/api/server.go
+@@ -11,6 +11,7 @@ import (
+ 	"os/user"
+ 	"path/filepath"
+ 	"strconv"
++	"time"
+ 
+ 	"github.com/mikuta0407/secon/internal/config"
+ 	"github.com/mikuta0407/secon/internal/engine"
+@@ -81,7 +82,12 @@ func (s *Server) Serve(ln net.Listener) error {
+ 	mux.HandleFunc("POST /v1/config/profiles", s.putProfile)
+ 	mux.HandleFunc("PUT /v1/config/profiles/{name}", s.putProfile)
+ 	mux.HandleFunc("DELETE /v1/config/profiles/{name}", s.deleteProfile)
+-	s.srv = &http.Server{Handler: mux}
++	s.srv = &http.Server{
++		Handler:           mux,
++		ReadHeaderTimeout: 5 * time.Second,
++		IdleTimeout:       30 * time.Second,
++		MaxHeaderBytes:    64 << 10,
++	}
+ 	err := s.srv.Serve(ln)
+ 	if errors.Is(err, http.ErrServerClosed) {
+ 		return nil
+diff --git a/internal/config/config.go b/internal/config/config.go
+index 7421093..fea15a4 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -11,6 +11,7 @@ import (
+ 	"path/filepath"
+ 	"regexp"
+ 	"strings"
++	"syscall"
+ 
+ 	"github.com/BurntSushi/toml"
+ 
+@@ -41,11 +42,15 @@ type Profile struct {
+ 	Hub      string `toml:"hub" json:"hub"`
+ 	User     string `toml:"user" json:"user"`
+ 	Password string `toml:"password,omitempty" json:"password,omitempty"` // 空なら匿名認証
+-	// PasswordSet は API 専用 (ファイルには書かない)。GET ではパスワードを返さずこれを true にし、
+-	// PUT で Password が空かつ true なら保存済みのパスワードを引き継ぐ
+-	PasswordSet bool   `toml:"-" json:"password_set,omitempty"`
+-	Mode        string `toml:"mode,omitempty" json:"mode,omitempty"` // "socks" | "nic"
+-	AutoConnect bool   `toml:"auto_connect,omitempty" json:"auto_connect,omitempty"`
++	// HashedPassword is SHA0(password || UPPER(username)) as 40 hex chars, as
++	// exported by SoftEther VPN Client .vpn files. Used when the plaintext is
++	// unavailable (for example an imported .vpn profile).
++	HashedPassword string `toml:"hashed_password,omitempty" json:"hashed_password,omitempty"`
++	// PasswordSet / HashedPasswordSet are API-only mirrors of Redacted().
++	PasswordSet       bool   `toml:"-" json:"password_set,omitempty"`
++	HashedPasswordSet bool   `toml:"-" json:"hashed_password_set,omitempty"`
++	Mode              string `toml:"mode,omitempty" json:"mode,omitempty"` // "socks" | "nic"
++	AutoConnect       bool   `toml:"auto_connect,omitempty" json:"auto_connect,omitempty"`
+ 
+ 	// サーバ証明書の検証。CertSHA256 があればピン留め、Insecure なら検証しない、どちらも無ければ OS の信頼ストア
+ 	CertSHA256 string `toml:"cert_sha256,omitempty" json:"cert_sha256,omitempty"`
+@@ -119,6 +124,9 @@ func (s Static) validate() error {
+ 	return nil
+ }
+ 
++var pinRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
++var hashedPasswordRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
++
+ var domainRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$`)
+ 
+ // Redacted はパスワードを伏せた写し (API で返す用)。
+@@ -126,6 +134,9 @@ func (p Profile) Redacted() Profile {
+ 	if p.Password != "" {
+ 		p.Password, p.PasswordSet = "", true
+ 	}
++	if p.HashedPassword != "" {
++		p.HashedPassword, p.HashedPasswordSet = "", true
++	}
+ 	if p.Socks.Password != "" {
+ 		p.Socks.Password, p.Socks.PasswordSet = "", true
+ 	}
+@@ -138,10 +149,13 @@ func (p *Profile) KeepPasswords(old *Profile) {
+ 	if p.Password == "" && p.PasswordSet && old != nil {
+ 		p.Password = old.Password
+ 	}
++	if p.HashedPassword == "" && p.HashedPasswordSet && old != nil {
++		p.HashedPassword = old.HashedPassword
++	}
+ 	if p.Socks.Password == "" && p.Socks.PasswordSet && old != nil {
+ 		p.Socks.Password = old.Socks.Password
+ 	}
+-	p.PasswordSet, p.Socks.PasswordSet = false, false
++	p.PasswordSet, p.HashedPasswordSet, p.Socks.PasswordSet = false, false, false
+ }
+ 
+ // DefaultPath は既定の設定ファイルパス。
+@@ -219,6 +233,13 @@ func (p *Profile) Normalize() error {
+ 		return i18n.Errorf("cfg.unknownMode", p.Mode)
+ 	}
+ 	p.CertSHA256 = strings.ToLower(strings.ReplaceAll(p.CertSHA256, ":", ""))
++	if p.CertSHA256 != "" && !pinRe.MatchString(p.CertSHA256) {
++		return i18n.Errorf("cfg.invalidCertPin", p.CertSHA256)
++	}
++	p.HashedPassword = strings.ToLower(p.HashedPassword)
++	if p.HashedPassword != "" && !hashedPasswordRe.MatchString(p.HashedPassword) {
++		return i18n.Errorf("cfg.invalidHashedPassword", p.HashedPassword)
++	}
+ 	if p.Proxy != "" {
+ 		u, err := url.Parse(p.Proxy)
+ 		if err != nil || u.Scheme != "http" || u.Hostname() == "" || u.Port() == "" {
+@@ -257,8 +278,10 @@ func (p *Profile) Normalize() error {
+ }
+ 
+ // Save は設定をファイルに書く (0600)。コメントは保持されない。
++// 予測可能な一時ファイル名 (symlink attack) を避け、既存ファイルの所有者を引き継ぐ。
+ func Save(path string, c *Config) error {
+-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++	dir := filepath.Dir(path)
++	if err := os.MkdirAll(dir, 0o755); err != nil {
+ 		return err
+ 	}
+ 	var b strings.Builder
+@@ -266,11 +289,43 @@ func Save(path string, c *Config) error {
+ 	if err := toml.NewEncoder(&b).Encode(c); err != nil {
+ 		return err
+ 	}
+-	tmp := path + ".tmp"
+-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
++	uid, gid := -1, -1
++	if fi, err := os.Stat(path); err == nil {
++		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
++			uid, gid = int(st.Uid), int(st.Gid)
++		}
++	} else if fi, err := os.Stat(dir); err == nil {
++		// 新規作成時は、root デーモンがユーザ所有ディレクトリに書く場合に
++		// そのディレクトリの所有者へ合わせる (ユーザのアプリが後で更新できるように)。
++		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
++			uid, gid = int(st.Uid), int(st.Gid)
++		}
++	}
++	tmp, err := os.CreateTemp(dir, ".secon-config-*.tmp")
++	if err != nil {
++		return err
++	}
++	tmpName := tmp.Name()
++	defer os.Remove(tmpName)
++	if err := tmp.Chmod(0o600); err != nil {
++		tmp.Close()
++		return err
++	}
++	if uid >= 0 && os.Geteuid() == 0 {
++		_ = tmp.Chown(uid, gid)
++	}
++	if _, err := tmp.WriteString(b.String()); err != nil {
++		tmp.Close()
++		return err
++	}
++	if err := tmp.Sync(); err != nil {
++		tmp.Close()
++		return err
++	}
++	if err := tmp.Close(); err != nil {
+ 		return err
+ 	}
+-	return os.Rename(tmp, path)
++	return os.Rename(tmpName, path)
+ }
+ 
+ // ProxyURL はプロキシ URL (未設定なら nil)。
+diff --git a/internal/config/config_test.go b/internal/config/config_test.go
+index 84206d8..994834c 100644
+--- a/internal/config/config_test.go
++++ b/internal/config/config_test.go
+@@ -132,3 +132,60 @@ func TestRedactAndKeepPasswords(t *testing.T) {
+ 		t.Errorf("new password replaced: %+v", n)
+ 	}
+ }
++
++func TestValidateCertPin(t *testing.T) {
++	base := Profile{Name: "x", Server: "s", Hub: "h", User: "u"}
++	bad := base
++	bad.CertSHA256 = "not-a-sha256"
++	if err := bad.Normalize(); err == nil {
++		t.Fatal("expected invalid certificate pin to be rejected")
++	}
++	ok := base
++	ok.CertSHA256 = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
++	if err := ok.Normalize(); err != nil {
++		t.Fatalf("valid pin rejected: %v", err)
++	}
++}
++
++func TestSaveDoesNotFollowPredictableTempSymlink(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "config.toml")
++	target := filepath.Join(dir, "victim")
++	if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(target, path+".tmp"); err != nil {
++		t.Fatal(err)
++	}
++	c := &Config{Profiles: []Profile{{Name: "a", Server: "vpn.example.com", Hub: "VPN", User: "u"}}}
++	if err := Save(path, c); err != nil {
++		t.Fatal(err)
++	}
++	got, err := os.ReadFile(target)
++	if err != nil || string(got) != "keep" {
++		t.Fatalf("victim file was modified: %q %v", got, err)
++	}
++	if _, err := Load(path); err != nil {
++		t.Fatalf("config not written: %v", err)
++	}
++}
++
++func TestHashedPasswordRedactAndValidate(t *testing.T) {
++	old := Profile{Name: "x", Password: "secret", HashedPassword: "0123456789abcdef0123456789abcdef01234567"}
++	r := old.Redacted()
++	if r.Password != "" || !r.PasswordSet || r.HashedPassword != "" || !r.HashedPasswordSet {
++		t.Fatalf("not redacted: %+v", r)
++	}
++	r.KeepPasswords(&old)
++	if r.Password != "secret" || r.HashedPassword != old.HashedPassword || r.PasswordSet || r.HashedPasswordSet {
++		t.Fatalf("keep failed: %+v", r)
++	}
++	bad := Profile{Name: "x", Server: "s", Hub: "h", User: "u", HashedPassword: "xyz"}
++	if err := bad.Normalize(); err == nil {
++		t.Fatal("expected invalid hashed password to be rejected")
++	}
++	good := Profile{Name: "x", Server: "s", Hub: "h", User: "u", HashedPassword: "0123456789ABCDEF0123456789abcdef01234567"}
++	if err := good.Normalize(); err != nil {
++		t.Fatalf("valid hashed password rejected: %v", err)
++	}
++}
+diff --git a/internal/engine/nic.go b/internal/engine/nic.go
+index 1b1cbd8..cdff056 100644
+--- a/internal/engine/nic.go
++++ b/internal/engine/nic.go
+@@ -92,6 +92,9 @@ func runNICMode(ctx context.Context, r *runner, sess *proto.Session) error {
+ 	r.dialer.Store(&dialerBox{&net.Dialer{}})
+ 	defer r.dialer.Store(nil)
+ 	r.connected(sess, dev.Name(), lease.IP.String(), addrString(lease.Router), addrStrings(lease.DNS))
++	if len(lease.Routes) > 0 {
++		r.logf("dhcp pushed routes: %v", lease.Routes)
++	}
+ 	r.logf("nic %s: %s gw %s routes %v default_gateway=%v", dev.Name(), lease.IP, lease.Router, settings.Routes, settings.DefaultGateway)
+ 
+ 	for {
+@@ -111,8 +114,8 @@ func runNICMode(ctx context.Context, r *runner, sess *proto.Session) error {
+ 			if err != nil {
+ 				return fmt.Errorf("dhcp renew: %w", err)
+ 			}
+-			if nl.IP != lease.IP || nl.Router != lease.Router {
+-				// アドレスが変わったらセッションごと張り直す
++			if nl.IP != lease.IP || nl.Router != lease.Router || !slices.Equal(nl.Routes, lease.Routes) {
++				// アドレスや経路が変わったらセッションごと張り直す
+ 				return fmt.Errorf("dhcp lease changed (%s -> %s)", lease.IP, nl.IP)
+ 			}
+ 			lease = nl
+@@ -176,8 +179,25 @@ func nicSettings(p config.Profile, l *l2.Lease, bypass []netip.Addr) nic.Setting
+ 		DefaultGateway: p.NIC.DefaultGateway,
+ 		Bypass:         bypass,
+ 	}
++	seen := map[netip.Prefix]bool{}
+ 	for _, r := range p.NIC.Routes {
+-		s.Routes = append(s.Routes, netip.MustParsePrefix(r).Masked())
++		prefix := netip.MustParsePrefix(r).Masked()
++		if seen[prefix] {
++			continue
++		}
++		seen[prefix] = true
++		s.Routes = append(s.Routes, nic.Route{Prefix: prefix})
++	}
++	// DHCP (RFC 3442) でサーバが通知した経路は、default_gateway を有効にしなくても
++	// そのまま分割トンネルとして取り込む。デフォルト経路 (0.0.0.0/0) の通知は
++	// ここでは無視し、全トラフィック転送は明示的な default_gateway 設定に任せる。
++	for _, r := range l.Routes {
++		prefix := r.Prefix.Masked()
++		if prefix.Bits() == 0 || seen[prefix] {
++			continue
++		}
++		seen[prefix] = true
++		s.Routes = append(s.Routes, nic.Route{Prefix: prefix, Gateway: r.Gateway})
+ 	}
+ 	if p.NIC.DNS {
+ 		s.DNS = l.DNS
+diff --git a/internal/engine/nic_test.go b/internal/engine/nic_test.go
+new file mode 100644
+index 0000000..70dc8e4
+--- /dev/null
++++ b/internal/engine/nic_test.go
+@@ -0,0 +1,41 @@
++package engine
++
++import (
++	"net/netip"
++	"testing"
++
++	"github.com/mikuta0407/secon/internal/config"
++	"github.com/mikuta0407/secon/internal/l2"
++)
++
++func TestNICSettingsUsesPushedRoutesInSplitTunnel(t *testing.T) {
++	p := config.Profile{NIC: config.NIC{
++		DefaultGateway: false,
++		DNS:            false,
++		Routes:         []string{"10.1.0.0/16"},
++	}}
++	lease := &l2.Lease{
++		IP:     netip.MustParsePrefix("192.168.30.10/24"),
++		Router: netip.MustParseAddr("192.168.30.1"),
++		Routes: []l2.Route{
++			{Prefix: netip.MustParsePrefix("172.16.5.0/24"), Gateway: netip.MustParseAddr("192.168.30.2")},
++			{Prefix: netip.MustParsePrefix("0.0.0.0/0")},
++		},
++	}
++	s := nicSettings(p, lease, nil)
++	if s.DefaultGateway {
++		t.Fatal("default gateway must stay disabled")
++	}
++	if len(s.Routes) != 2 {
++		t.Fatalf("routes = %v, want user route + pushed route", s.Routes)
++	}
++	if s.Routes[0].Prefix != netip.MustParsePrefix("10.1.0.0/16") {
++		t.Fatalf("routes[0] = %v", s.Routes[0])
++	}
++	if s.Routes[1].Prefix != netip.MustParsePrefix("172.16.5.0/24") || s.Routes[1].Gateway != netip.MustParseAddr("192.168.30.2") {
++		t.Fatalf("routes[1] = %v", s.Routes[1])
++	}
++	if len(s.DNS) != 0 {
++		t.Fatalf("DNS must not be overridden by default: %v", s.DNS)
++	}
++}
+diff --git a/internal/engine/runner.go b/internal/engine/runner.go
+index e1889dd..24b8983 100644
+--- a/internal/engine/runner.go
++++ b/internal/engine/runner.go
+@@ -2,6 +2,7 @@ package engine
+ 
+ import (
+ 	"context"
++	"encoding/hex"
+ 	"errors"
+ 	"fmt"
+ 	"net"
+@@ -218,7 +219,14 @@ func (r *runner) session(ctx context.Context) error {
+ 		return err
+ 	}
+ 	login := proto.LoginConfig{Hub: p.Hub, Username: p.User, Password: p.Password, AuthType: proto.AuthPassword}
+-	if p.Password == "" {
++	if p.HashedPassword != "" {
++		if raw, err := hex.DecodeString(p.HashedPassword); err == nil && len(raw) == proto.SHA0Size {
++			login.HashedPassword = raw
++			login.AuthType = proto.AuthPassword
++		} else {
++			return fmt.Errorf("invalid hashed_password for profile %q", p.Name)
++		}
++	} else if p.Password == "" {
+ 		login.AuthType = proto.AuthAnonymous
+ 	}
+ 	sess, hello, err := proto.Handshake(conn, login)
+diff --git a/internal/i18n/messages.go b/internal/i18n/messages.go
+index ee06ad5..1a0e29c 100644
+--- a/internal/i18n/messages.go
++++ b/internal/i18n/messages.go
+@@ -12,6 +12,8 @@ var messages = map[string][2]string{
+ 	"cfg.userRequired":           {"enter a user name", "ユーザ名を入力してください"},
+ 	"cfg.unknownMode":            {"unknown mode %q (nic or socks)", "モード %q は不明です (nic または socks)"},
+ 	"cfg.invalidProxy":           {"invalid HTTP proxy %q (http://host:port)", "HTTP Proxy の形式が不正です: %q (http://host:port)"},
++	"cfg.invalidCertPin":         {"invalid certificate SHA-256 pin %q (expected 64 hex characters)", "証明書ピン %q が不正です (64 桁の 16 進数を指定してください)"},
++	"cfg.invalidHashedPassword":  {"invalid hashed password %q (expected 40 hex characters)", "ハッシュ済みパスワード %q が不正です (40 桁の 16 進数を指定してください)"},
+ 	"cfg.invalidRoute":           {"invalid route %q (IPv4, e.g. 10.0.0.0/8)", "経路の形式が不正です: %q (IPv4。例 10.0.0.0/8)"},
+ 	"cfg.invalidForwardListen":   {"invalid port forward listen address %q (e.g. 127.0.0.1:13389)", "ポート転送の待受アドレスが不正です: %q (例 127.0.0.1:13389)"},
+ 	"cfg.invalidForwardTarget":   {"invalid port forward target %q (e.g. 10.0.0.5:3389)", "ポート転送の転送先が不正です: %q (例 10.0.0.5:3389)"},
+diff --git a/internal/l2/dhcp.go b/internal/l2/dhcp.go
+index 9226870..471bb22 100644
+--- a/internal/l2/dhcp.go
++++ b/internal/l2/dhcp.go
+@@ -13,10 +13,17 @@ import (
+ 	"github.com/insomniacslk/dhcp/dhcpv4"
+ )
+ 
++// Route は DHCP サーバが通知した静的経路 (RFC 3442 option 121/249 または option 33)。
++type Route struct {
++	Prefix  netip.Prefix
++	Gateway netip.Addr // 未指定 (invalid / 0.0.0.0) なら DHCP の router (option 3) を使う
++}
++
+ // Lease は DHCP で得た設定。
+ type Lease struct {
+ 	IP        netip.Prefix
+ 	Router    netip.Addr
++	Routes    []Route // サーバから通知された経路 (default_gateway 設定とは別に扱う)
+ 	DNS       []netip.Addr
+ 	Domain    string     // ドメイン名 (option 15)
+ 	Server    netip.Addr // DHCP サーバ ID
+@@ -135,7 +142,11 @@ func (c *DHCPClient) modifiers() []dhcpv4.Modifier {
+ 		dhcpv4.WithHwAddr(c.mac),
+ 		dhcpv4.WithBroadcast(true),
+ 		dhcpv4.WithRequestedOptions(dhcpv4.OptionSubnetMask, dhcpv4.OptionRouter,
+-			dhcpv4.OptionDomainNameServer, dhcpv4.OptionInterfaceMTU, dhcpv4.OptionDomainName),
++			dhcpv4.OptionDomainNameServer, dhcpv4.OptionInterfaceMTU, dhcpv4.OptionDomainName,
++			// RFC 3442 classless static routes (121) and the Microsoft alias (249),
++			// plus the older classful static routes (33) as a fallback.
++			dhcpv4.OptionClasslessStaticRoute, dhcpv4.GenericOptionCode(249),
++			dhcpv4.GenericOptionCode(33)),
+ 		dhcpv4.WithOption(dhcpv4.OptClientIdentifier(append([]byte{1}, c.mac...))),
+ 	}
+ 	if c.hostname != "" {
+@@ -207,7 +218,7 @@ func leaseFromAck(ack *dhcpv4.DHCPv4) (*Lease, error) {
+ 	if m := ack.SubnetMask(); m != nil {
+ 		bits, _ = m.Size()
+ 	}
+-	l := &Lease{IP: netip.PrefixFrom(ip, bits), Acquired: time.Now()}
++	l := &Lease{IP: netip.PrefixFrom(ip, bits), Acquired: time.Now(), Routes: leaseRoutes(ack)}
+ 	if rs := ack.Router(); len(rs) > 0 {
+ 		l.Router, _ = netip.AddrFromSlice(rs[0].To4())
+ 	}
+@@ -219,6 +230,16 @@ func leaseFromAck(ack *dhcpv4.DHCPv4) (*Lease, error) {
+ 	if s := ack.ServerIdentifier(); s != nil {
+ 		l.Server, _ = netip.AddrFromSlice(s.To4())
+ 	}
++	// Some SoftEther hubs omit DHCP option 3 (router). In that case use the
++	// DHCP server itself, which is normally the virtual hub gateway, or the
++	// first usable address in the assigned subnet.
++	if !l.Router.IsValid() {
++		if l.Server.IsValid() && !l.Server.IsUnspecified() {
++			l.Router = l.Server
++		} else if l.IP.Addr().Is4() {
++			l.Router = l.IP.Masked().Addr().Next()
++		}
++	}
+ 	if mtu, err := dhcpv4.GetUint16(dhcpv4.OptionInterfaceMTU, ack.Options); err == nil {
+ 		l.MTU = int(mtu)
+ 	}
+@@ -226,3 +247,60 @@ func leaseFromAck(ack *dhcpv4.DHCPv4) (*Lease, error) {
+ 	l.LeaseTime = ack.IPAddressLeaseTime(time.Hour)
+ 	return l, nil
+ }
++
++// leaseRoutes extracts routes pushed by the DHCP server.
++// RFC 3442: option 121 overrides option 33 entirely; some servers use option 249
++// (Microsoft's alias for 121). Gateways of 0.0.0.0 mean "use the DHCP router".
++func leaseRoutes(ack *dhcpv4.DHCPv4) []Route {
++	for _, code := range []uint8{121, 249} {
++		def := ack.Options.Get(dhcpv4.GenericOptionCode(code))
++		if len(def) == 0 {
++			continue
++		}
++		var routes dhcpv4.Routes
++		if err := routes.FromBytes(def); err != nil {
++			continue
++		}
++		out := make([]Route, 0, len(routes))
++		for _, r := range routes {
++			if r == nil || r.Dest == nil {
++				continue
++			}
++			ip, ok := netip.AddrFromSlice(r.Dest.IP.To4())
++			if !ok {
++				continue
++			}
++			ones, _ := r.Dest.Mask.Size()
++			if ones < 0 || ones > 32 {
++				continue
++			}
++			route := Route{Prefix: netip.PrefixFrom(ip, ones).Masked()}
++			if gw, ok := netip.AddrFromSlice(r.Router.To4()); ok && !gw.IsUnspecified() {
++				route.Gateway = gw
++			}
++			out = append(out, route)
++		}
++		if len(out) > 0 {
++			return out
++		}
++	}
++	// Option 33: repeated pairs of classful destination network + router.
++	v := ack.Options.Get(dhcpv4.GenericOptionCode(33))
++	var out []Route
++	for i := 0; i+8 <= len(v); i += 8 {
++		ip := netip.AddrFrom4([4]byte(v[i : i+4]))
++		bits := 24
++		switch {
++		case v[i] < 128:
++			bits = 8
++		case v[i] < 192:
++			bits = 16
++		}
++		route := Route{Prefix: netip.PrefixFrom(ip, bits).Masked()}
++		if gw, ok := netip.AddrFromSlice(v[i+4 : i+8]); ok && !gw.IsUnspecified() {
++			route.Gateway = gw
++		}
++		out = append(out, route)
++	}
++	return out
++}
+diff --git a/internal/l2/dhcp_gateway_test.go b/internal/l2/dhcp_gateway_test.go
+new file mode 100644
+index 0000000..cce5ff9
+--- /dev/null
++++ b/internal/l2/dhcp_gateway_test.go
+@@ -0,0 +1,27 @@
++package l2
++
++import (
++	"net"
++	"net/netip"
++	"testing"
++
++	"github.com/insomniacslk/dhcp/dhcpv4"
++)
++
++func TestLeaseFromAckFallbackGateway(t *testing.T) {
++	ack, err := dhcpv4.New(
++		dhcpv4.WithMessageType(dhcpv4.MessageTypeAck),
++		dhcpv4.WithYourIP([]byte{192, 168, 30, 10}),
++		dhcpv4.WithOption(dhcpv4.OptSubnetMask(net.CIDRMask(24, 32))),
++		dhcpv4.WithOption(dhcpv4.OptServerIdentifier([]byte{192, 168, 30, 1})),
++		dhcpv4.WithOption(dhcpv4.OptIPAddressLeaseTime(3600*1000000000)),
++	)
++	if err != nil { t.Fatal(err) }
++	ack.YourIPAddr = []byte{192, 168, 30, 10}
++	fixed := ack
++	lease, err := leaseFromAck(fixed)
++	if err != nil { t.Fatal(err) }
++	if !lease.Router.IsValid() || lease.Router != netip.MustParseAddr("192.168.30.1") {
++		t.Fatalf("router = %v, want 192.168.30.1", lease.Router)
++	}
++}
+diff --git a/internal/l2/dhcp_routes_test.go b/internal/l2/dhcp_routes_test.go
+new file mode 100644
+index 0000000..7497afb
+--- /dev/null
++++ b/internal/l2/dhcp_routes_test.go
+@@ -0,0 +1,71 @@
++package l2
++
++import (
++	"net"
++	"net/netip"
++	"testing"
++
++	"github.com/insomniacslk/dhcp/dhcpv4"
++)
++
++func routeAck(t *testing.T, mods ...dhcpv4.Modifier) *dhcpv4.DHCPv4 {
++	t.Helper()
++	ack, err := dhcpv4.New(mods...)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return ack
++}
++
++func TestLeaseFromAckClasslessRoutes(t *testing.T) {
++	ack := routeAck(t,
++		dhcpv4.WithMessageType(dhcpv4.MessageTypeAck),
++		dhcpv4.WithYourIP([]byte{192, 168, 30, 10}),
++		dhcpv4.WithOption(dhcpv4.OptSubnetMask(net.CIDRMask(24, 32))),
++		dhcpv4.WithOption(dhcpv4.OptRouter(net.ParseIP("192.168.30.1"))),
++		dhcpv4.WithOption(dhcpv4.OptClasslessStaticRoute(
++			&dhcpv4.Route{Dest: &net.IPNet{IP: net.ParseIP("10.20.0.0").To4(), Mask: net.CIDRMask(16, 32)}, Router: net.ParseIP("192.168.30.2").To4()},
++			&dhcpv4.Route{Dest: &net.IPNet{IP: net.ParseIP("172.16.5.0").To4(), Mask: net.CIDRMask(24, 32)}, Router: net.IPv4zero.To4()},
++		)),
++	)
++	ack.YourIPAddr = []byte{192, 168, 30, 10}
++	lease, err := leaseFromAck(ack)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(lease.Routes) != 2 {
++		t.Fatalf("routes = %v, want 2", lease.Routes)
++	}
++	if lease.Routes[0].Prefix != netip.MustParsePrefix("10.20.0.0/16") {
++		t.Fatalf("prefix = %v", lease.Routes[0].Prefix)
++	}
++	if lease.Routes[0].Gateway != netip.MustParseAddr("192.168.30.2") {
++		t.Fatalf("gateway = %v", lease.Routes[0].Gateway)
++	}
++	// 0.0.0.0 gateway means "use the DHCP router (option 3)".
++	if lease.Routes[1].Prefix != netip.MustParsePrefix("172.16.5.0/24") {
++		t.Fatalf("prefix = %v", lease.Routes[1].Prefix)
++	}
++	if lease.Routes[1].Gateway.IsValid() {
++		t.Fatalf("zero gateway should stay invalid, got %v", lease.Routes[1].Gateway)
++	}
++}
++
++func TestLeaseFromAckMicrosoftClasslessRoutes(t *testing.T) {
++	ack := routeAck(t,
++		dhcpv4.WithMessageType(dhcpv4.MessageTypeAck),
++		dhcpv4.WithYourIP([]byte{192, 168, 30, 10}),
++		dhcpv4.WithOption(dhcpv4.OptSubnetMask(net.CIDRMask(24, 32))),
++		dhcpv4.WithOption(dhcpv4.Option{Code: dhcpv4.GenericOptionCode(249), Value: dhcpv4.OptClasslessStaticRoute(
++			&dhcpv4.Route{Dest: &net.IPNet{IP: net.ParseIP("10.30.0.0").To4(), Mask: net.CIDRMask(16, 32)}, Router: net.ParseIP("192.168.30.1").To4()},
++		).Value}),
++	)
++	ack.YourIPAddr = []byte{192, 168, 30, 10}
++	lease, err := leaseFromAck(ack)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(lease.Routes) != 1 || lease.Routes[0].Prefix != netip.MustParsePrefix("10.30.0.0/16") {
++		t.Fatalf("routes = %v", lease.Routes)
++	}
++}
+diff --git a/internal/l2/emu.go b/internal/l2/emu.go
+index 42b550f..9f179fd 100644
+--- a/internal/l2/emu.go
++++ b/internal/l2/emu.go
+@@ -27,6 +27,7 @@ type Emulator struct {
+ 	mu      sync.Mutex
+ 	addr    netip.Prefix
+ 	gw      netip.Addr
++	routes  []Route // DHCP サーバが通知した経路 (最長一致)
+ 	arp     map[netip.Addr]arpEntry
+ 	pending map[netip.Addr][][]byte
+ 	asked   map[netip.Addr]time.Time // ARP 要求を最後に送った時刻
+@@ -56,6 +57,13 @@ func (e *Emulator) SetIPv4(addr netip.Prefix, gw netip.Addr) {
+ 	e.mu.Unlock()
+ }
+ 
++// SetRoutes は経路と次ホップを設定する (経路の Gateway が無効ならデフォルトゲートウェイ)。
++func (e *Emulator) SetRoutes(routes []Route) {
++	e.mu.Lock()
++	e.routes = append([]Route(nil), routes...)
++	e.mu.Unlock()
++}
++
+ // Out は VPN へ送るべきフレームのチャネル。
+ func (e *Emulator) Out() <-chan []byte { return e.out }
+ 
+@@ -143,12 +151,34 @@ func (e *Emulator) ToVPN(pkt []byte) []byte {
+ 	}
+ 
+ 	hop := dst
+-	if !e.addr.Contains(dst) {
+-		if !e.gw.IsValid() {
++	matchedBits := -1
++	if e.addr.Contains(dst) {
++		matchedBits = e.addr.Bits()
++	} else {
++		if !e.gw.IsValid() && len(e.routes) == 0 {
+ 			return nil
+ 		}
+ 		hop = e.gw
+ 	}
++	// サーバが通知した経路を最長一致で適用する。ローカルサブネットより広い
++	// 経路 (サブネットと同幅以下) は直接配送のままにする。
++	for _, r := range e.routes {
++		if !r.Prefix.Contains(dst) || r.Prefix.Bits() <= matchedBits {
++			continue
++		}
++		gw := r.Gateway
++		if !gw.IsValid() || gw.IsUnspecified() {
++			gw = e.gw
++		}
++		if !gw.IsValid() {
++			continue
++		}
++		hop = gw
++		matchedBits = r.Prefix.Bits()
++	}
++	if !hop.IsValid() {
++		return nil
++	}
+ 	now := time.Now()
+ 	if ent, ok := e.arp[hop]; ok {
+ 		if now.Sub(ent.seen) > arpRefresh && now.Sub(e.asked[hop]) > arpRetry {
+diff --git a/internal/l2/emu_test.go b/internal/l2/emu_test.go
+index fa8af1b..1070785 100644
+--- a/internal/l2/emu_test.go
++++ b/internal/l2/emu_test.go
+@@ -101,3 +101,31 @@ func TestEmulatorPendingBounded(t *testing.T) {
+ 		t.Fatalf("pending destinations = %d, want <= %d", n, maxPendingIPs)
+ 	}
+ }
++
++func TestEmulatorUsesPushedRouteGateway(t *testing.T) {
++	me := net.HardwareAddr{0x5e, 0, 0, 0, 0, 1}
++	gwMAC := net.HardwareAddr{0x5e, 0, 0, 0, 0, 2}
++	altMAC := net.HardwareAddr{0x5e, 0, 0, 0, 0, 3}
++	e := NewEmulator(me)
++	e.SetIPv4(netip.MustParsePrefix("10.0.0.5/24"), netip.MustParseAddr("10.0.0.1"))
++	e.SetRoutes([]Route{{Prefix: netip.MustParsePrefix("192.168.50.0/24"), Gateway: netip.MustParseAddr("10.0.0.2")}})
++
++	// 通知された経路の宛先は、デフォルトゲートウェイではなく経路の次ホップへ ARP する
++	if f := e.ToVPN(ipPacket("10.0.0.5", "192.168.50.10")); f != nil {
++		t.Fatal("expected pending")
++	}
++	req := recv(t, e)
++	if !bytes.Equal(req[38:42], []byte{10, 0, 0, 2}) {
++		t.Fatalf("arp target = %v, want 10.0.0.2", net.IP(req[38:42]))
++	}
++	// デフォルトゲートウェイは従来どおり
++	if f := e.ToVPN(ipPacket("10.0.0.5", "8.8.8.8")); f != nil {
++		t.Fatal("expected pending")
++	}
++	req = recv(t, e)
++	if !bytes.Equal(req[38:42], []byte{10, 0, 0, 1}) {
++		t.Fatalf("arp target = %v, want 10.0.0.1", net.IP(req[38:42]))
++	}
++	_ = gwMAC
++	_ = altMAC
++}
+diff --git a/internal/nic/netcfg_darwin.go b/internal/nic/netcfg_darwin.go
+index 3774338..ee76441 100644
+--- a/internal/nic/netcfg_darwin.go
++++ b/internal/nic/netcfg_darwin.go
+@@ -48,6 +48,7 @@ func Apply(dev Device, s Settings, logf func(string, ...any)) (Undo, error) {
+ 	}
+ 	undos = append(undos, func() { run("ifconfig", name, "inet", ip, "-alias") })
+ 	u.setIPv4(s.Address, s.Gateway)
++	u.setRoutes(s.Routes)
+ 
+ 	addRoute := func(dst netip.Prefix, gwArgs ...string) error {
+ 		kind := "-net"
+@@ -60,8 +61,15 @@ func Apply(dev Device, s Settings, logf func(string, ...any)) (Undo, error) {
+ 		}
+ 		err := run("route", append([]string{"-n", "add", kind, target}, gwArgs...)...)
+ 		if err != nil && strings.Contains(err.Error(), "File exists") {
+-			// 前回の異常終了で残った経路など。張り替えて使う
+-			err = run("route", append([]string{"-n", "change", kind, target}, gwArgs...)...)
++			// 既存の経路は他の VPN クライアントやネットワーク設定が使っている
++			// 可能性がある。自分たちの utun を指している (前回の異常終了で残った)
++			// 場合だけ引き継ぎ、別インターフェース宛てなら触らず残す。
++			if !routeUsesInterface(dst, name) {
++				logf("route %s already exists on another interface; leaving it alone", dst)
++				return nil
++			}
++			undos = append(undos, func() { run("route", "-n", "delete", kind, target) })
++			return nil
+ 		}
+ 		if err != nil {
+ 			return err
+@@ -97,9 +105,9 @@ func Apply(dev Device, s Settings, logf func(string, ...any)) (Undo, error) {
+ 			}
+ 		}
+ 	}
+-	for _, p := range s.Routes {
+-		// 次ホップの決定は L2 エミュレーションが行う (サブネット外ならゲートウェイ)
+-		if err := addRoute(p, "-interface", name); err != nil {
++	for _, r := range s.Routes {
++		// 次ホップの決定は L2 エミュレーションが行う (経路の Gateway かデフォルトゲートウェイ)
++		if err := addRoute(r.Prefix, "-interface", name); err != nil {
+ 			return fail(err)
+ 		}
+ 	}
+@@ -115,6 +123,22 @@ func Apply(dev Device, s Settings, logf func(string, ...any)) (Undo, error) {
+ 	return undo, nil
+ }
+ 
++// routeUsesInterface は dst への経路が ifname を使っているかを返す。
++func routeUsesInterface(dst netip.Prefix, ifname string) bool {
++	out, err := exec.Command("route", "-n", "get", dst.Addr().String()).Output()
++	if err != nil {
++		return false
++	}
++	sc := bufio.NewScanner(bytes.NewReader(out))
++	for sc.Scan() {
++		k, v, ok := strings.Cut(strings.TrimSpace(sc.Text()), ":")
++		if ok && k == "interface" && strings.TrimSpace(v) == ifname {
++			return true
++		}
++	}
++	return false
++}
++
+ // currentGateway は dst への現在の経路の次ホップを route add 用の引数で返す。
+ // 直結のサブネット上なら nil。
+ func currentGateway(dst netip.Addr) ([]string, error) {
+diff --git a/internal/nic/netcfg_linux.go b/internal/nic/netcfg_linux.go
+index 47937ed..1653766 100644
+--- a/internal/nic/netcfg_linux.go
++++ b/internal/nic/netcfg_linux.go
+@@ -91,10 +91,15 @@ func Apply(dev Device, s Settings, logf func(string, ...any)) (Undo, error) {
+ 			}
+ 		}
+ 	}
+-	for _, p := range s.Routes {
++	for _, route := range s.Routes {
++		p := route.Prefix
++		gw := s.Gateway
++		if route.Gateway.IsValid() && !route.Gateway.IsUnspecified() {
++			gw = route.Gateway
++		}
+ 		r := &netlink.Route{Dst: ipNet(p), LinkIndex: link.Attrs().Index}
+-		if s.Gateway.IsValid() && viaGateway(s.Address, p) {
+-			r.Gw = s.Gateway.AsSlice()
++		if gw.IsValid() && viaGateway(s.Address, p) {
++			r.Gw = gw.AsSlice()
+ 		}
+ 		if err := addRoute(r); err != nil {
+ 			return fail(err)
+diff --git a/internal/nic/nic.go b/internal/nic/nic.go
+index 90e39c7..b66e6f3 100644
+--- a/internal/nic/nic.go
++++ b/internal/nic/nic.go
+@@ -17,16 +17,22 @@ type Device interface {
+ 	Close() error
+ }
+ 
++// Route は VPN 経由にする宛先と次ホップ (Gateway が無効なら VPN のデフォルトゲートウェイ)。
++type Route struct {
++	Prefix  netip.Prefix
++	Gateway netip.Addr
++}
++
+ // Settings は VPN 接続後に OS へ設定する内容。
+ type Settings struct {
+ 	Address        netip.Prefix
+ 	Gateway        netip.Addr // VPN 側ゲートウェイ (DHCP の router)
+ 	MTU            int
+-	Routes         []netip.Prefix // VPN 経由にする宛先
+-	DefaultGateway bool           // VPN をデフォルトゲートウェイにする
+-	Bypass         []netip.Addr   // DefaultGateway 時に元の経路で送る宛先 (VPN サーバとプロキシ)
+-	DNS            []netip.Addr   // 空なら DNS を設定しない
+-	DNSDomains     []string       // この DNS で解決するドメイン (DefaultGateway 時は全ドメイン)
++	Routes         []Route      // VPN 経由にする宛先 (ユーザ設定 + DHCP が通知した経路)
++	DefaultGateway bool         // VPN をデフォルトゲートウェイにする
++	Bypass         []netip.Addr // DefaultGateway 時に元の経路で送る宛先 (VPN サーバとプロキシ)
++	DNS            []netip.Addr // 空なら DNS を設定しない
++	DNSDomains     []string     // この DNS で解決するドメイン (DefaultGateway 時は全ドメイン)
+ }
+ 
+ // Undo は Apply した設定を元に戻す。
+diff --git a/internal/nic/utun_darwin.go b/internal/nic/utun_darwin.go
+index 4de91bd..5334e64 100644
+--- a/internal/nic/utun_darwin.go
++++ b/internal/nic/utun_darwin.go
+@@ -134,3 +134,11 @@ func (u *utun) Close() error {
+ }
+ 
+ func (u *utun) setIPv4(addr netip.Prefix, gw netip.Addr) { u.emu.SetIPv4(addr, gw) }
++
++func (u *utun) setRoutes(routes []Route) {
++	converted := make([]l2.Route, 0, len(routes))
++	for _, r := range routes {
++		converted = append(converted, l2.Route{Prefix: r.Prefix, Gateway: r.Gateway})
++	}
++	u.emu.SetRoutes(converted)
++}
+diff --git a/internal/proto/client.go b/internal/proto/client.go
+index 84aa6d4..c09615a 100644
+--- a/internal/proto/client.go
++++ b/internal/proto/client.go
+@@ -26,15 +26,19 @@ const (
+ 
+ 	connectingTimeout = 15 * time.Second
+ 	maxNoop           = 30
++	// SoftEther's handshake packs are tiny (a few KB). Bound the response body
++	// so a malicious server cannot make the client allocate hundreds of MB.
++	maxHandshakePackSize = 8 << 20
+ )
+ 
+ // LoginConfig は認証情報。
+ type LoginConfig struct {
+-	Hub      string
+-	Username string
+-	Password string // AuthType=AuthPassword のとき
+-	AuthType uint32
+-	UniqueID []byte // 20 バイト。nil なら乱数
++	Hub            string
++	Username       string
++	Password       string // AuthType=AuthPassword のとき
++	HashedPassword []byte // 20 バイト。設定されていれば HashPassword の代わりにこれを使う (.vpn インポート用)
++	AuthType       uint32
++	UniqueID       []byte // 20 バイト。nil なら乱数
+ }
+ 
+ // Hello はサーバの Hello。
+@@ -147,7 +151,13 @@ func loginPack(cfg LoginConfig, random []byte) *Pack {
+ 	p.AddStr("username", cfg.Username)
+ 	p.AddInt("authtype", cfg.AuthType)
+ 	if cfg.AuthType == AuthPassword {
+-		sp := SecurePassword(HashPassword(cfg.Username, cfg.Password), random)
++		var hashed [SHA0Size]byte
++		if len(cfg.HashedPassword) == SHA0Size {
++			copy(hashed[:], cfg.HashedPassword)
++		} else {
++			hashed = HashPassword(cfg.Username, cfg.Password)
++		}
++		sp := SecurePassword(hashed, random)
+ 		p.AddData("secure_password", sp[:])
+ 	}
+ 	// use_encrypt=0 だと TLS を外れて平文になるので必ず 1。TCP 1 本で使うため qos/half は 0
+@@ -191,9 +201,14 @@ func parseWelcome(p *Pack) (*Welcome, error) {
+ 	if w.SessionName == "" || w.ConnectionName == "" || len(w.SessionKey) != 20 {
+ 		return nil, errors.New("invalid welcome pack")
+ 	}
+-	if w.Timeout == 0 {
++	if w.Timeout < 5*time.Second {
++		// A tiny timeout would make keepAliveLoop call rand.Int64N(0) and panic,
++		// and it is not a sane session timeout anyway.
+ 		w.Timeout = 30 * time.Second
+ 	}
++	if w.Timeout > 24*time.Hour {
++		w.Timeout = 24 * time.Hour
++	}
+ 	return w, nil
+ }
+ 
+@@ -222,7 +237,7 @@ func readPackResponse(br *bufio.Reader) (*Pack, error) {
+ 		return nil, fmt.Errorf("http status %s", resp.Status)
+ 	}
+ 	n, err := strconv.Atoi(resp.Header.Get("Content-Length"))
+-	if err != nil || n <= 0 || n > 512<<20 {
++	if err != nil || n <= 0 || n > maxHandshakePackSize {
+ 		return nil, fmt.Errorf("invalid content-length %q", resp.Header.Get("Content-Length"))
+ 	}
+ 	return ReadPack(resp.Body, n)
+diff --git a/internal/proto/hashed_test.go b/internal/proto/hashed_test.go
+new file mode 100644
+index 0000000..b400b3b
+--- /dev/null
++++ b/internal/proto/hashed_test.go
+@@ -0,0 +1,32 @@
++package proto
++
++import (
++	"bytes"
++	"testing"
++)
++
++func TestLoginPackUsesHashedPassword(t *testing.T) {
++	var hashed [SHA0Size]byte
++	for i := range hashed {
++		hashed[i] = byte(i)
++	}
++	random := make([]byte, SHA0Size)
++	for i := range random {
++		random[i] = byte(255 - i)
++	}
++	p := loginPack(LoginConfig{
++		Hub:            "VPN",
++		Username:       "alice",
++		Password:       "wrong-plaintext-must-be-ignored",
++		HashedPassword: hashed[:],
++		AuthType:       AuthPassword,
++	}, random)
++	got, ok := p.GetData("secure_password")
++	if !ok {
++		t.Fatal("secure_password missing")
++	}
++	want := SecurePassword(hashed, random)
++	if !bytes.Equal(got, want[:]) {
++		t.Fatalf("secure_password = %x, want %x", got, want[:])
++	}
++}
+diff --git a/internal/proto/pack.go b/internal/proto/pack.go
+index 614382c..6bfd617 100644
+--- a/internal/proto/pack.go
++++ b/internal/proto/pack.go
+@@ -21,7 +21,7 @@ const (
+ 	maxElementNameLen = 63
+ 	maxPackElements   = 262144
+ 	maxPackValues     = 262144
+-	maxPackDataSize   = 384 << 20
++	maxPackDataSize   = 8 << 20
+ )
+ 
+ // Element は PACK の 1 要素。Values の各要素の Go 型は Type に対応する
+diff --git a/internal/proto/session.go b/internal/proto/session.go
+index 2fb394b..3cd29db 100644
+--- a/internal/proto/session.go
++++ b/internal/proto/session.go
+@@ -161,6 +161,9 @@ func (s *Session) sendKeepAlive() error {
+ // keepAliveLoop は timeout/5〜timeout/2 のランダム間隔で KeepAlive を送る。
+ func (s *Session) keepAliveLoop() {
+ 	t := s.Welcome.Timeout
++	if t < 2*time.Second {
++		t = 30 * time.Second
++	}
+ 	for {
+ 		d := max(time.Duration(mrand.Int64N(int64(t/2))), t/5)
+ 		select {
+diff --git a/internal/proto/welcome_test.go b/internal/proto/welcome_test.go
+new file mode 100644
+index 0000000..ead62e9
+--- /dev/null
++++ b/internal/proto/welcome_test.go
+@@ -0,0 +1,36 @@
++package proto
++
++import (
++	"testing"
++	"time"
++)
++
++func TestParseWelcomeClampsTimeout(t *testing.T) {
++	makePack := func(ms uint32) *Pack {
++		p := NewPack()
++		p.AddStr("session_name", "S-1")
++		p.AddStr("connection_name", "C-1")
++		p.AddData("session_key", make([]byte, 20))
++		p.AddInt("timeout", ms)
++		p.AddInt("use_encrypt", 1)
++		return p
++	}
++	for _, tc := range []struct {
++		ms   uint32
++		want time.Duration
++	}{
++		{0, 30 * time.Second},
++		{1, 30 * time.Second},
++		{4000, 30 * time.Second},
++		{60_000, 60 * time.Second},
++		{0xffffffff, 24 * time.Hour},
++	} {
++		w, err := parseWelcome(makePack(tc.ms))
++		if err != nil {
++			t.Fatalf("timeout %d: %v", tc.ms, err)
++		}
++		if w.Timeout != tc.want {
++			t.Fatalf("timeout %d ms => %s, want %s", tc.ms, w.Timeout, tc.want)
++		}
++	}
++}

@@ -1,0 +1,20 @@
+secon 0.2.4-vpnimport, arm64 macOS
+==================================
+
+Upstream: https://github.com/mikuta0407/secon (v0.2.0 source)
+Patches:
+  1. internal/l2/dhcp.go: DHCP gateway fallback when the server omits option 3
+     (router), which some SoftEther hubs do.
+  2. internal/l2/dhcp.go + internal/l2/emu.go: parse and install server-pushed
+     routes (RFC 3442 option 121 / Microsoft 249, plus option 33) as split
+     tunnel routes. The default route is only taken over when the profile
+     explicitly enables nic.default_gateway.
+  3. internal/nic/netcfg_darwin.go: when a route already exists on another
+     interface (for example another VPN client), leave it untouched instead
+     of changing and later deleting it.
+  4. Security hardening: clamp Welcome timeout, cap handshake PACK size,
+     validate certificate pins, write config atomically without predictable
+     temp-file symlink targets, and add API HTTP timeouts.
+  5. Profiles can authenticate with hashed_password (SHA0(password || UPPER(user)),
+     40 hex chars) imported from Windows SoftEther VPN Client .vpn files.
+Build: Go 1.26.5, darwin/arm64, CGO_ENABLED=0, -ldflags "-X main.version=0.2.4-vpnimport"

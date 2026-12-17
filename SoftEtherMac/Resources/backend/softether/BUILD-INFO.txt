@@ -1,0 +1,16 @@
+SoftEther VPN Client 5.02 Build 5192 (Developer Edition), arm64 macOS
+=====================================================================
+
+Source:  https://github.com/SoftEtherVPN/SoftEtherVPN (vendored at ../../../../upstream-softether)
+Target:  arm64-apple-macos (Apple Silicon)
+Build:   CMake Release, OpenSSL 3.0.9, libsodium 1.0.20, OQS disabled
+Files:   vpncmd, vpnclient, libcedar.dylib, libmayaqua.dylib, hamcore.se2
+Packaging: relative rpaths and embedded source/OpenSSL paths; no local workspace paths
+
+The app copies these files into:
+  ~/Library/Application Support/SoftEtherMac/softether/
+before starting the legacy backend, because vpnclient writes vpn_client.config
+next to its executable. The copy keeps the signed app bundle immutable.
+
+Note: the official vpnclient still requires a TAP kernel extension. On current
+macOS the app defaults to the bundled userspace secon engine instead.

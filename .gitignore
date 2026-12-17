@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+
+# Swift Package Manager / build outputs
+.build/
+.build-cache/
+.tools/
+dist/
+*.xcuserstate
+xcuserdata/
+
+# Local upstream reference checkout (not part of this repository)
+upstream-softether/
+
+# Editor/OS temporary files
+*~
+*.swp
+
+# Source archive generated locally
+*.zip

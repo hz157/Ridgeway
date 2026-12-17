@@ -1,0 +1,34 @@
+Ridgeway (越岭)
+Copyright 2026 Ridgeway contributors
+
+Ridgeway is an independent macOS client for the SoftEther VPN protocol.
+
+This project is based on the SoftEther VPN open-source project:
+https://github.com/SoftEtherVPN/SoftEtherVPN
+
+SoftEther VPN is Copyright SoftEther Project at University of Tsukuba and
+is distributed under the Apache License, Version 2.0.
+
+The password-change protocol implementation in
+SoftEtherMac/Sources/SoftEtherCore/SoftEtherPasswordService.swift and
+SoftEtherMac/Sources/SoftEtherCore/SoftEtherCrypto.swift is derived from the protocol
+implemented in SoftEther VPN's src/Cedar/Protocol.c, src/Cedar/Sam.c,
+src/Cedar/Account.c, src/Mayaqua/Pack.c and src/Mayaqua/HTTP.c,
+which are licensed under the Apache License, Version 2.0.
+
+Bundled connection engine:
+  secon (https://github.com/mikuta0407/secon), upstream v0.2.0 with local
+  patches (bundled build 0.2.4-vpnimport).
+  Copyright 2026 mikuta0407 and contributors, licensed under the Apache
+  License, Version 2.0. See SoftEtherMac/Resources/backend/secon-LICENSE.txt and
+  SoftEtherMac/Resources/backend/secon-NOTICE.txt.
+
+Bundled legacy backend:
+  SoftEther VPN Client 5.02 (vpncmd, vpnclient, libcedar, libmayaqua,
+  hamcore.se2), built from the SoftEtherVPN source tree for arm64.
+  Licensed under the Apache License, Version 2.0.
+
+Ridgeway is not affiliated with, endorsed by, or sponsored by the SoftEther
+VPN Project, SoftEther Corporation, or the University of Tsukuba.
+"SoftEther" is used only to describe protocol compatibility and the
+bundled upstream components.
